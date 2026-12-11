@@ -2,29 +2,24 @@
 
 이전 Streamlit 사이트의 프레임별 Temporary 그래프, 누적 그래프, LLM Prompt를 유지하면서 Roboflow 학습 모델 `models/best.pt`를 연결한 버전입니다.
 
-## Windows VS Code 실행
+## v4 변경 사항 (한 화면 버전)
+- 영상 분석 · 레이블링 확인 · 지식그래프 · LLM 질의응답을 탭 없이 한 화면에 표시 (LLM은 맨 오른쪽)
+- 사이드바의 '최대 분석 시점 수' 삭제: 선택한 간격으로 영상 끝까지 분석 (서버 보호용 내부 상한 1200개 시점)
+- 관계 추론 개선 (`factory_core.infer_relations`)
+  - 워터마크·자막(logo, text)은 그래프에서 제외
+  - 같은 물체를 HMI/control box로 중복 탐지하거나 같은 클래스 박스가 겹치면 하나만 유지
+  - transports는 제품이 실제로 컨베이어 위(on)에 있을 때만, handles는 로봇/그리퍼가 제품과 맞닿을 때만 생성
+  - 버튼·그리퍼는 contains 대신 part_of, 랙/제어함 contains는 제품·상자에만 적용
+  - 관계마다 구분(위치 관측 / 규칙 후보)과 근거 문장을 저장
+- 지식그래프: 물리 엔진을 끄고 고정 배치, 글씨 크게, 누적 그래프는 같은 관계를 하나로 합쳐 횟수로 표시
 
-1. 기존 실행 중인 터미널에서 `Ctrl+C`로 중지하세요.
-2. 새 ZIP을 별도 폴더에 압축 해제하고 `factory_kg_web` 폴더를 VS Code에서 여세요.
-3. 터미널에서 아래 명령을 **한 줄씩** 실행하세요.
-
+## 실행
 ```powershell
 python -m pip install -r requirements.txt
 python -m streamlit run app.py
 ```
 
-4. `http://localhost:8501`을 열고 영상을 업로드하세요.
-
-## 바뀐 내용
-- `models/best.pt`: 사용자 학습 모델
-- `factory_core.py`: YOLO 탐지 및 라벨-온톨로지 매핑, SIFT 의존 없는 초기화
-- `app.py`: YOLO 모델 로딩, 신뢰도 슬라이더, 그래프 연결
-- `requirements.txt`: ultralytics 추가
-
-## 한계와 주의
-- 학습 모델의 실제 정확도는 검증 영상과 mAP/precision/recall로 확인해야 합니다.
-- 2초 간격 추적은 간단한 위치 기반 추적이며, **ByteTrack 자체가 아닙니다**. 프레임 간 동일 ID가 항상 보장되지 않습니다.
-- 공정 타임라인은 기존 펜팩토리 영상에 고정되어 있어 영상에 맞게 수정해야 합니다.
-- `controls`, `handles` 같은 의미 관계는 실제 동작을 관찰한 확정 사실이 아니라 규칙 기반 후보입니다.
-- LLM 응답은 기존 사이트처럼 Ollama가 실행 중이어야 가능합니다.
-- 로컬 시연용이며 외부 공개 서비스가 아닙니다.
+## 한계
+- 객체 추적은 위치 기반 간단 추적기이며 장면이 바뀌면 같은 물체도 새 ID를 받을 수 있습니다.
+- controls·transports·handles는 온톨로지 규칙 후보이며 실제 제어를 관측한 것이 아닙니다.
+- 탐지 정확도는 best.pt(라벨 이미지 55장) 성능에 따릅니다.

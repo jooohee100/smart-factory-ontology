@@ -27,7 +27,7 @@ def detect_yolo(frame, model, conf=0.25):
         cls = YOLO_CLASS_MAP.get(raw, raw.replace(' ', '_'))
         box = tuple(float(v) for v in b.xyxy[0].tolist())
         dets.append(dict(cls=cls, raw_cls=raw, conf=float(b.conf.item()), box=box, super=family(cls)))
-    return nms_by_class(dets, thr=0.5)
+    return dedupe_detections(nms_by_class(dets, thr=0.5))
 
 def init_yolo_video(path):
     """Initialize ontology without requiring SIFT reference frames from a particular video."""
@@ -123,6 +123,7 @@ RELATION_SCHEMA = [
     ("contains",     "Equipment",      "PhysicalObject", "spatial",    "A 박스가 B 박스를 포함"),
     ("on",           "Product",        "Equipment",      "spatial",    "제품이 컨베이어 위에 놓임"),
     ("adjacent_to",  "Equipment",      "Equipment",      "spatial",    "박스 간격이 가까움(서로 인접)"),
+    ("part_of",      "Equipment",      "Equipment",      "spatial",    "버튼/그리퍼가 HMI·제어함·로봇의 일부"),
 ] + [(r, d, g, "semantic", desc) for d, r, g, desc in SEMANTIC_RULES]
 SPATIAL_RELS  = {r[0] for r in RELATION_SCHEMA if r[3] == "spatial"}
 SEMANTIC_RELS = {r[0] for r in RELATION_SCHEMA if r[3] == "semantic"}
@@ -462,3 +463,110 @@ def init_video(path):
         G_all.add_node(name,kind="process",desc=desc)
         if i: G_all.add_edge(PROCESS_TIMELINE[i-1][2],name,label="precedes",t=-1.)
     POS.clear()
+
+
+# =====================================================================
+# v4: 탐지 정리 + 근거가 있는 관계 추론 (웹서비스에서 사용)
+# =====================================================================
+# 영상 워터마크(SMART FACTORY, 학교 로고)와 자막 글자는 설비가 아니므로 그래프에서 제외
+GRAPH_EXCLUDE = {"Logo", "TextLabel"}
+# 서로 헷갈리기 쉬운 클래스: 같은 위치를 거의 겹쳐서 잡으면 신뢰도 높은 쪽 하나만 유지
+CONFUSABLE = [{"HMI", "ControlCabinet"}]
+
+def dedupe_detections(dets, cross_iou=0.6, nested=0.8):
+    keep = []
+    for d in sorted(dets, key=lambda x: -x["conf"]):
+        dup = False
+        for k in keep:
+            inter = inter_area(k["box"], d["box"]); small = min(area(k["box"]), area(d["box"])) or 1
+            if k["cls"] == d["cls"] and inter / small > nested:          # 같은 클래스 박스가 다른 박스 안에 중복
+                dup = True
+            elif any({k["cls"], d["cls"]} <= g for g in CONFUSABLE) and iou(k["box"], d["box"]) > cross_iou:
+                dup = True
+            if dup: break
+        if not dup: keep.append(d)
+    return keep
+
+def graph_dets(dets):
+    return [d for d in dets if d["cls"] not in GRAPH_EXCLUDE]
+
+PART_OF_HOSTS = {"Button": ("HMI", "ControlCabinet"), "Gripper": ("Cobot",)}
+CONTAINERS = {"WorkpieceRack", "ControlCabinet"}
+SUPPORTS = {"ConveyorBelt", "Pallet"}
+GOODS = {"Workpiece", "Box"}
+MAJOR = {"Cobot", "HMI", "ControlCabinet", "WorkpieceRack"}          # 인접 관계를 볼 주요 설비
+
+def _on_top(a, b):
+    """a(제품) 박스의 아랫변이 b(컨베이어/팔레트) 영역 안에 있고 가로로 절반 이상 겹침"""
+    xo = min(a[2], b[2]) - max(a[0], b[0]); ha = a[3] - a[1]
+    return xo > 0.5 * (a[2] - a[0]) and b[1] - 0.3 * ha <= a[3] <= b[3] + 0.3 * ha
+
+def infer_relations(dets, diag):
+    """반환: [{'subject','relation','object','type','reason'}]
+    type = 'spatial'(박스 위치로 관측) | 'rule'(온톨로지 규칙 후보, 위치 근거가 있을 때만)"""
+    D = graph_dets(dets); out = []; seen = set()
+    def add(a, r, b, typ, why):
+        if (a["id"], r, b["id"]) not in seen:
+            seen.add((a["id"], r, b["id"]))
+            out.append(dict(subject=a["id"], relation=r, object=b["id"], type=typ, reason=why))
+    near = lambda a, b, f: box_gap(a["box"], b["box"]) < f * diag
+    # 1) 제품 on 컨베이어/팔레트
+    for p in D:
+        if p["cls"] not in GOODS: continue
+        for s in D:
+            if s["cls"] in SUPPORTS and _on_top(p["box"], s["box"]):
+                add(p, "on", s, "spatial", f"{p['cls']} 박스 아랫변이 {s['cls']} 영역 안에 있음")
+    # 2) 랙/제어함 contains 제품 (제품 박스의 85% 이상이 안쪽)
+    for c in D:
+        if c["cls"] not in CONTAINERS: continue
+        for p in D:
+            if p["cls"] in GOODS and area(p["box"]) < area(c["box"]) and inter_area(c["box"], p["box"]) / max(area(p["box"]), 1) > 0.85:
+                add(c, "contains", p, "spatial", f"{p['cls']} 박스의 85% 이상이 {c['cls']} 박스 안에 있음")
+    # 3) 버튼/그리퍼 part_of 가장 가까운 본체 (겹치거나 매우 가까울 때만)
+    for x in D:
+        hosts = [h for h in D if h["cls"] in PART_OF_HOSTS.get(x["cls"], ())]
+        hosts = [h for h in hosts if inter_area(h["box"], x["box"]) > 0 or near(h, x, 0.03)]
+        if hosts:
+            h = min(hosts, key=lambda h: box_gap(h["box"], x["box"]))
+            add(x, "part_of", h, "spatial", f"{x['cls']} 박스가 {h['cls']} 박스와 겹치거나 맞닿아 있음")
+    # 4) 주요 설비끼리 인접
+    for a in D:
+        for b in D:
+            if a["id"] < b["id"] and a["cls"] != b["cls"] and a["cls"] in MAJOR and b["cls"] in MAJOR:
+                if inter_area(a["box"], b["box"]) / max(min(area(a["box"]), area(b["box"])), 1) < 0.3 and near(a, b, 0.05):
+                    add(a, "adjacent_to", b, "spatial", "두 설비 박스 간격이 화면 대각선의 5% 미만")
+    on = {(r["subject"], r["object"]) for r in out if r["relation"] == "on"}
+    # 5) 온톨로지 규칙 후보 (위치 근거가 있을 때만 생성)
+    for c in D:
+        if c["cls"] != "ConveyorBelt": continue
+        for p in D:
+            if (p["id"], c["id"]) in on:
+                add(c, "transports", p, "rule", "규칙 ConveyorBelt→transports→Workpiece + 제품이 컨베이어 위(on)")
+    for r in [x for x in D if x["cls"] == "Cobot"]:
+        tools = [r] + [g for g in D if g["cls"] == "Gripper" and (inter_area(g["box"], r["box"]) > 0 or near(g, r, 0.03))]
+        for p in D:
+            if p["cls"] in GOODS and any(near(t, p, 0.02) or inter_area(t["box"], p["box"]) > 0 for t in tools):
+                add(r, "handles", p, "rule", "규칙 Cobot→handles→Workpiece + 로봇/그리퍼 박스가 제품과 맞닿음")
+    for h in [x for x in D if x["cls"] == "HMI"]:
+        for tgt in ("ConveyorBelt", "Cobot"):
+            cand = [x for x in D if x["cls"] == tgt]
+            if cand:
+                t = min(cand, key=lambda x: box_gap(x["box"], h["box"]))
+                add(h, "controls", t, "rule", f"규칙 HMI→controls→{tgt} (같은 장면에 함께 등장, 실제 제어는 미확인)")
+    return out
+
+def summarize_for_llm(snaps):
+    """전체 분석 시점 질문용 요약: 객체별 등장 구간과 관계별 등장 시점을 압축"""
+    objs, rels = {}, {}
+    for s in snaps:
+        for r in s["rows"]:
+            if r.get("in_graph", True):
+                o = objs.setdefault(r["id"], {"class": r["class"], "first": s["time"], "last": s["time"], "frames": 0, "max_conf": 0})
+                o["last"] = s["time"]; o["frames"] += 1; o["max_conf"] = max(o["max_conf"], r["confidence"])
+        for x in s["relations"]:
+            k = (x["subject"], x["relation"], x["object"])
+            e = rels.setdefault(k, {"subject": k[0], "relation": k[1], "object": k[2], "type": x["type"], "times": []})
+            e["times"].append(s["time"])
+    for e in rels.values():
+        e["count"] = len(e["times"]); e["first"] = e["times"][0]; e["last"] = e["times"][-1]; e["times"] = e["times"][:10]
+    return {"objects": objs, "relations": sorted(rels.values(), key=lambda e: -e["count"])}
